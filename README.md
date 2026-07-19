@@ -29,6 +29,15 @@ fast-tarzst.exe "C:\圧縮元" "D:\保存先"
 
 保存先が圧縮元と同じ場所、または圧縮元の配下にある場合は、作成中のアーカイブを取り込まないよう処理を拒否します。
 
+## Linuxでの展開
+
+GNU tarが使用する `zstd` コマンドを導入したうえで展開します。
+
+```bash
+sudo apt-get install zstd
+tar --zstd -xf 圧縮元名_YYYYMMDD-HHMMSS.tar.zst
+```
+
 ## ビルド
 
 ```powershell
