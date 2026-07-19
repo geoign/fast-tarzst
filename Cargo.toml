@@ -1,0 +1,23 @@
+[package]
+name = "fast-tarzst"
+version = "0.1.0"
+edition = "2024"
+description = "Fast, multithreaded tar.zst archiver for Windows"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ctrlc = "3"
+dunce = "1"
+tar = "0.4"
+zstd = { version = "0.13", features = ["zstdmt"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
+
