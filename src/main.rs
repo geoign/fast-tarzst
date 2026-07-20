@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 
-const COMPRESSION_LEVEL: i32 = 2;
+const DEFAULT_COMPRESSION_LEVEL: i32 = 2;
+const MIN_COMPRESSION_LEVEL: i32 = 1;
+const MAX_COMPRESSION_LEVEL: i32 = 19;
 const OUTPUT_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 
 fn main() -> ExitCode {
@@ -24,12 +26,12 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    let Some((source_arg, destination_arg)) = parse_arguments()? else {
+    let Some(arguments) = parse_arguments()? else {
         return Ok(());
     };
 
-    let source = canonical_directory(&source_arg, "圧縮元")?;
-    let destination = canonical_directory(&destination_arg, "保存先")?;
+    let source = canonical_directory(&arguments.source, "圧縮元")?;
+    let destination = canonical_directory(&arguments.destination, "保存先")?;
     validate_locations(&source, &destination)?;
 
     let archive_root = source
@@ -44,14 +46,16 @@ fn run() -> Result<()> {
 
     let workers = logical_worker_count();
     eprintln!(
-        "作成中: {} (zstd Lv.{COMPRESSION_LEVEL}, {workers}スレッド)",
-        output_path.display()
+        "作成中: {} (zstd Lv.{}, {workers}スレッド)",
+        output_path.display(),
+        arguments.level
     );
 
     let archive_result = create_archive(
         &source,
         &archive_root,
         output_file,
+        arguments.level,
         workers,
         Arc::clone(&cancelled),
     );
@@ -71,9 +75,22 @@ fn run() -> Result<()> {
     println!("{}", output_path.display());
     Ok(())
 }
+struct Arguments {
+    source: OsString,
+    destination: OsString,
+    level: i32,
+}
 
-fn parse_arguments() -> Result<Option<(OsString, OsString)>> {
-    let mut args = env::args_os();
+fn parse_arguments() -> Result<Option<Arguments>> {
+    parse_arguments_from(env::args_os())
+}
+
+fn parse_arguments_from<I, S>(args: I) -> Result<Option<Arguments>>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut args = args.into_iter().map(Into::into);
     let program = args.next().unwrap_or_else(|| OsString::from("fast-tarzst"));
     let remaining: Vec<OsString> = args.collect();
 
@@ -87,17 +104,55 @@ fn parse_arguments() -> Result<Option<(OsString, OsString)>> {
         return Ok(None);
     }
 
-    if remaining.len() != 2 {
+    let mut level = DEFAULT_COMPRESSION_LEVEL;
+    let mut paths = Vec::new();
+    let mut index = 0;
+    let mut parse_options = true;
+    while index < remaining.len() {
+        let argument = &remaining[index];
+        if parse_options && argument == OsStr::new("--") {
+            parse_options = false;
+        } else if parse_options && matches!(argument.to_str(), Some("-l" | "--level")) {
+            index += 1;
+            let value = remaining
+                .get(index)
+                .context("--level の後に圧縮レベルを指定してください")?;
+            level = parse_compression_level(value)?;
+        } else if parse_options {
+            if let Some(value) = argument
+                .to_str()
+                .and_then(|value| value.strip_prefix("--level="))
+            {
+                level = parse_compression_level(OsStr::new(value))?;
+            } else if argument
+                .to_str()
+                .is_some_and(|value| value.starts_with('-'))
+            {
+                bail!("不明なオプションです: {}", argument.to_string_lossy());
+            } else {
+                paths.push(argument.clone());
+            }
+        } else {
+            paths.push(argument.clone());
+        }
+        index += 1;
+    }
+
+    if paths.len() != 2 {
         print_usage(&program);
         bail!("圧縮元ディレクトリと保存先ディレクトリを1つずつ指定してください");
     }
 
-    Ok(Some((remaining[0].clone(), remaining[1].clone())))
+    Ok(Some(Arguments {
+        source: paths[0].clone(),
+        destination: paths[1].clone(),
+        level,
+    }))
 }
 
 fn print_usage(program: &OsStr) {
     eprintln!(
-        "使用方法: {} <圧縮元ディレクトリ> <保存先ディレクトリ>",
+        "使用方法: {} [--level {MIN_COMPRESSION_LEVEL}-{MAX_COMPRESSION_LEVEL}] <圧縮元ディレクトリ> <保存先ディレクトリ>",
         Path::new(program)
             .file_name()
             .unwrap_or(program)
@@ -105,6 +160,18 @@ fn print_usage(program: &OsStr) {
     );
 }
 
+fn parse_compression_level(value: &OsStr) -> Result<i32> {
+    let display = value.to_string_lossy();
+    let level = display
+        .parse::<i32>()
+        .with_context(|| format!("圧縮レベルは整数で指定してください: {display}"))?;
+    if !(MIN_COMPRESSION_LEVEL..=MAX_COMPRESSION_LEVEL).contains(&level) {
+        bail!(
+            "圧縮レベルは {MIN_COMPRESSION_LEVEL} から {MAX_COMPRESSION_LEVEL} の範囲で指定してください: {level}"
+        );
+    }
+    Ok(level)
+}
 fn canonical_directory(path: &OsStr, label: &str) -> Result<PathBuf> {
     let original = Path::new(path);
     let canonical = dunce::canonicalize(original)
@@ -179,11 +246,12 @@ fn create_archive(
     source: &Path,
     archive_root: &OsStr,
     output_file: File,
+    compression_level: i32,
     workers: u32,
     cancelled: Arc<AtomicBool>,
 ) -> Result<()> {
     let buffered_output = BufWriter::with_capacity(OUTPUT_BUFFER_SIZE, output_file);
-    let mut encoder = zstd::stream::write::Encoder::new(buffered_output, COMPRESSION_LEVEL)
+    let mut encoder = zstd::stream::write::Encoder::new(buffered_output, compression_level)
         .context("Zstandardエンコーダーを初期化できません")?;
     encoder
         .multithread(workers)
@@ -280,6 +348,7 @@ mod tests {
             &source,
             source.file_name().unwrap(),
             output_file,
+            DEFAULT_COMPRESSION_LEVEL,
             logical_worker_count(),
             Arc::new(AtomicBool::new(false)),
         )?;
@@ -313,5 +382,24 @@ mod tests {
         let source = Path::new(r"C:\data");
         assert!(validate_locations(source, Path::new(r"C:\data\backup")).is_err());
         assert!(validate_locations(source, Path::new(r"D:\backup")).is_ok());
+    }
+
+    #[test]
+    fn accepts_an_explicit_compression_level() -> Result<()> {
+        let arguments =
+            parse_arguments_from(["fast-tarzst", "--level", "10", r"C:\input", r"D:\output"])?
+                .context("arguments should be present")?;
+
+        assert_eq!(arguments.level, 10);
+        assert_eq!(arguments.source, OsStr::new(r"C:\input"));
+        assert_eq!(arguments.destination, OsStr::new(r"D:\output"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_compression_level_outside_the_supported_range() {
+        assert!(
+            parse_arguments_from(["fast-tarzst", "--level=20", r"C:\input", r"D:\output"]).is_err()
+        );
     }
 }

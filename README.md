@@ -1,10 +1,10 @@
 # fast-tarzst
 
-Windows向けの高速な `tar.zst` 作成CLIです。指定ディレクトリをtarストリームとして生成しながら、Zstandardレベル2で直接圧縮します。tar中間ファイルは作成しません。
+Windows向けの高速な `tar.zst` 作成CLIです。指定ディレクトリをtarストリームとして生成しながら、選択したZstandard圧縮レベルで直接圧縮します。tar中間ファイルは作成しません。
 
 ## 特徴
 
-- Zstandard圧縮レベル2固定
+- Zstandard圧縮レベル1～19（既定は2）
 - 利用可能な全論理CPUを圧縮ワーカーに使用
 - 指定した保存先へ `.tar.zst` を直接書き込み
 - tar生成とZstandard圧縮をオンザフライで実行
@@ -17,6 +17,12 @@ Windows向けの高速な `tar.zst` 作成CLIです。指定ディレクトリ�
 
 ```powershell
 fast-tarzst.exe "C:\圧縮元" "D:\保存先"
+```
+
+圧縮レベルを指定する場合：
+
+```powershell
+fast-tarzst.exe --level 10 "C:\圧縮元" "D:\保存先"
 ```
 
 出力名は次の形式で自動生成されます。
