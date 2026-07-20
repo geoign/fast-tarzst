@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- Added optional low-overhead `--progress` telemetry for processed bytes,
+  compressed output bytes, and elapsed time.
+- Progress reporting does not pre-scan the source tree and remains disabled by
+  default for direct CLI use.
+
 ## 0.3.0
 
 - Vendored `tar` crate 0.4.46 and replaced its large-entry copy path with a

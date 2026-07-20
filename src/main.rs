@@ -4,8 +4,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use chrono::Local;
@@ -14,6 +16,7 @@ const DEFAULT_COMPRESSION_LEVEL: i32 = 2;
 const MIN_COMPRESSION_LEVEL: i32 = 1;
 const MAX_COMPRESSION_LEVEL: i32 = 19;
 const OUTPUT_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
     match run() {
@@ -57,6 +60,7 @@ fn run() -> Result<()> {
         output_file,
         arguments.level,
         workers,
+        arguments.progress,
         Arc::clone(&cancelled),
     );
 
@@ -79,6 +83,7 @@ struct Arguments {
     source: OsString,
     destination: OsString,
     level: i32,
+    progress: bool,
 }
 
 fn parse_arguments() -> Result<Option<Arguments>> {
@@ -105,6 +110,7 @@ where
     }
 
     let mut level = DEFAULT_COMPRESSION_LEVEL;
+    let mut progress = false;
     let mut paths = Vec::new();
     let mut index = 0;
     let mut parse_options = true;
@@ -118,6 +124,8 @@ where
                 .get(index)
                 .context("--level の後に圧縮レベルを指定してください")?;
             level = parse_compression_level(value)?;
+        } else if parse_options && argument == OsStr::new("--progress") {
+            progress = true;
         } else if parse_options {
             if let Some(value) = argument
                 .to_str()
@@ -147,12 +155,13 @@ where
         source: paths[0].clone(),
         destination: paths[1].clone(),
         level,
+        progress,
     }))
 }
 
 fn print_usage(program: &OsStr) {
     eprintln!(
-        "使用方法: {} [--level {MIN_COMPRESSION_LEVEL}-{MAX_COMPRESSION_LEVEL}] <圧縮元ディレクトリ> <保存先ディレクトリ>",
+        "使用方法: {} [--level {MIN_COMPRESSION_LEVEL}-{MAX_COMPRESSION_LEVEL}] [--progress] <圧縮元ディレクトリ> <保存先ディレクトリ>",
         Path::new(program)
             .file_name()
             .unwrap_or(program)
@@ -248,10 +257,20 @@ fn create_archive(
     output_file: File,
     compression_level: i32,
     workers: u32,
+    show_progress: bool,
     cancelled: Arc<AtomicBool>,
 ) -> Result<()> {
+    let input_bytes = Arc::new(AtomicU64::new(0));
+    let output_bytes = Arc::new(AtomicU64::new(0));
+    let mut progress_reporter = ProgressReporter::start(
+        show_progress,
+        Arc::clone(&input_bytes),
+        Arc::clone(&output_bytes),
+    );
+
     let buffered_output = BufWriter::with_capacity(OUTPUT_BUFFER_SIZE, output_file);
-    let mut encoder = zstd::stream::write::Encoder::new(buffered_output, compression_level)
+    let counted_output = CountingWriter::new(buffered_output, output_bytes);
+    let mut encoder = zstd::stream::write::Encoder::new(counted_output, compression_level)
         .context("Zstandardエンコーダーを初期化できません")?;
     encoder
         .multithread(workers)
@@ -260,7 +279,8 @@ fn create_archive(
         .include_checksum(true)
         .context("Zstandardチェックサムを有効にできません")?;
 
-    let interruptible_encoder = InterruptibleWriter::new(encoder, Arc::clone(&cancelled));
+    let counted_encoder = CountingWriter::new(encoder, input_bytes);
+    let interruptible_encoder = InterruptibleWriter::new(counted_encoder, Arc::clone(&cancelled));
     let mut archive = tar::Builder::new(interruptible_encoder);
     archive.follow_symlinks(false);
     archive
@@ -275,14 +295,92 @@ fn create_archive(
         bail!("処理がキャンセルされました");
     }
 
-    let encoder = interruptible_encoder.into_inner();
-    let mut buffered_output = encoder
+    let encoder = interruptible_encoder.into_inner().into_inner();
+    let counted_output = encoder
         .finish()
         .context("Zstandardストリームを完了できません")?;
+    let mut buffered_output = counted_output.into_inner();
     buffered_output
         .flush()
         .context("出力ファイルへ書き込めません")?;
+    progress_reporter.stop();
     Ok(())
+}
+
+struct CountingWriter<W> {
+    inner: W,
+    bytes: Arc<AtomicU64>,
+}
+
+impl<W> CountingWriter<W> {
+    fn new(inner: W, bytes: Arc<AtomicU64>) -> Self {
+        Self { inner, bytes }
+    }
+
+    fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buffer)?;
+        self.bytes.fetch_add(written as u64, Ordering::Relaxed);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct ProgressReporter {
+    stop_sender: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ProgressReporter {
+    fn start(enabled: bool, input_bytes: Arc<AtomicU64>, output_bytes: Arc<AtomicU64>) -> Self {
+        if !enabled {
+            return Self {
+                stop_sender: None,
+                thread: None,
+            };
+        }
+
+        let (stop_sender, stop_receiver) = mpsc::channel();
+        let started = Instant::now();
+        let thread = thread::spawn(move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                stop_receiver.recv_timeout(PROGRESS_INTERVAL)
+            {
+                eprintln!(
+                    "FAST_TARZST_PROGRESS {} {} {}",
+                    input_bytes.load(Ordering::Relaxed),
+                    output_bytes.load(Ordering::Relaxed),
+                    started.elapsed().as_millis()
+                );
+            }
+        });
+
+        Self {
+            stop_sender: Some(stop_sender),
+            thread: Some(thread),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop_sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ProgressReporter {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 struct InterruptibleWriter<W> {
@@ -350,6 +448,7 @@ mod tests {
             output_file,
             DEFAULT_COMPRESSION_LEVEL,
             logical_worker_count(),
+            false,
             Arc::new(AtomicBool::new(false)),
         )?;
 
@@ -393,6 +492,17 @@ mod tests {
         assert_eq!(arguments.level, 10);
         assert_eq!(arguments.source, OsStr::new(r"C:\input"));
         assert_eq!(arguments.destination, OsStr::new(r"D:\output"));
+        assert!(!arguments.progress);
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_progress_output() -> Result<()> {
+        let arguments =
+            parse_arguments_from(["fast-tarzst", "--progress", r"C:\input", r"D:\output"])?
+                .context("arguments should be present")?;
+
+        assert!(arguments.progress);
         Ok(())
     }
 
