@@ -17,6 +17,9 @@ const MIN_COMPRESSION_LEVEL: i32 = 1;
 const MAX_COMPRESSION_LEVEL: i32 = 19;
 const OUTPUT_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_IO_WORKERS: usize = 16;
+const PREFETCH_WINDOW: usize = 128;
+const MAX_BUFFERED_FILE_SIZE: u64 = 16 * 1024 * 1024;
 
 fn main() -> ExitCode {
     match run() {
@@ -48,8 +51,9 @@ fn run() -> Result<()> {
     install_cancel_handler(Arc::clone(&cancelled))?;
 
     let workers = logical_worker_count();
+    let io_workers = io_worker_count();
     eprintln!(
-        "作成中: {} (zstd Lv.{}, {workers}スレッド)",
+        "作成中: {} (zstd Lv.{}, {workers}圧縮スレッド, {io_workers}先読みスレッド)",
         output_path.display(),
         arguments.level
     );
@@ -244,6 +248,13 @@ fn logical_worker_count() -> u32 {
         .min(u32::MAX as usize) as u32
 }
 
+fn io_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(MAX_IO_WORKERS)
+}
+
 fn install_cancel_handler(cancelled: Arc<AtomicBool>) -> Result<()> {
     ctrlc::set_handler(move || {
         cancelled.store(true, Ordering::Relaxed);
@@ -282,9 +293,16 @@ fn create_archive(
     let counted_encoder = CountingWriter::new(encoder, input_bytes);
     let interruptible_encoder = InterruptibleWriter::new(counted_encoder, Arc::clone(&cancelled));
     let mut archive = tar::Builder::new(interruptible_encoder);
+    let io_workers = io_worker_count();
     archive.follow_symlinks(false);
     archive
-        .append_dir_all(Path::new(archive_root), source)
+        .append_dir_all_prefetched(
+            Path::new(archive_root),
+            source,
+            io_workers,
+            PREFETCH_WINDOW,
+            MAX_BUFFERED_FILE_SIZE,
+        )
         .with_context(|| format!("圧縮元の読み込みに失敗しました: {}", source.display()))?;
     archive.finish().context("tarストリームを完了できません")?;
 
@@ -439,6 +457,14 @@ mod tests {
             source.join("nested").join("image.bin"),
             [0_u8, 1, 2, 3, 255],
         )?;
+        let large_contents = vec![0x5a_u8; MAX_BUFFERED_FILE_SIZE as usize + 1];
+        fs::write(source.join("large.bin"), &large_contents)?;
+        for index in 0..257 {
+            fs::write(
+                source.join(format!("small-{index:03}.txt")),
+                format!("entry {index}\n"),
+            )?;
+        }
 
         let (output_path, output_file) =
             create_output_file(&destination, source.file_name().unwrap())?;
@@ -472,6 +498,15 @@ mod tests {
         assert_eq!(
             files.get(Path::new("入力 データ/nested/image.bin")),
             Some(&vec![0_u8, 1, 2, 3, 255])
+        );
+        assert_eq!(
+            files.get(Path::new("入力 データ/large.bin")),
+            Some(&large_contents)
+        );
+        assert_eq!(files.len(), 260);
+        assert_eq!(
+            files.get(Path::new("入力 データ/small-256.txt")),
+            Some(&b"entry 256\n".to_vec())
         );
         Ok(())
     }

@@ -1,9 +1,15 @@
 use std::cell::RefCell;
+#[cfg(windows)]
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::io::prelude::*;
 use std::path::Path;
 use std::str;
+#[cfg(windows)]
+use std::sync::{Arc, Mutex, mpsc};
+#[cfg(windows)]
+use std::thread;
 
 use crate::header::BLOCK_SIZE;
 use crate::header::GNU_SPARSE_HEADERS_COUNT;
@@ -563,6 +569,38 @@ impl<W: Write> Builder<W> {
         append_dir_all(self.get_mut(), path.as_ref(), src_path.as_ref(), options)
     }
 
+    /// Adds a directory recursively while reading regular files ahead on
+    /// parallel worker threads.
+    ///
+    /// On Windows this avoids serializing the file-open and cold-read latency
+    /// of directories containing many small files. Archive entries are still
+    /// emitted in order by the calling thread, and memory use is bounded by
+    /// `window * max_buffered_file_size`. On other platforms, or when symlink
+    /// following is enabled, this falls back to `append_dir_all`.
+    pub fn append_dir_all_prefetched<P, Q>(
+        &mut self,
+        path: P,
+        src_path: Q,
+        workers: usize,
+        window: usize,
+        max_buffered_file_size: u64,
+    ) -> io::Result<()>
+    where
+        P: AsRef<Path>,
+        Q: AsRef<Path>,
+    {
+        let options = self.options;
+        append_dir_all_prefetched(
+            self.get_mut(),
+            path.as_ref(),
+            src_path.as_ref(),
+            options,
+            workers,
+            window,
+            max_buffered_file_size,
+        )
+    }
+
     /// Finish writing this archive, emitting the termination sections.
     ///
     /// This function should only be called when the archive has been written
@@ -1097,6 +1135,274 @@ fn append_dir_all(
         }
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn append_dir_all_prefetched(
+    dst: &mut dyn Write,
+    path: &Path,
+    src_path: &Path,
+    options: BuilderOptions,
+    _workers: usize,
+    _window: usize,
+    _max_buffered_file_size: u64,
+) -> io::Result<()> {
+    append_dir_all(dst, path, src_path, options)
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+enum PrefetchEntryKind {
+    Directory,
+    File,
+    Symlink(std::path::PathBuf),
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct PrefetchEntry {
+    source_path: std::path::PathBuf,
+    archive_path: std::path::PathBuf,
+    metadata: fs::Metadata,
+    kind: PrefetchEntryKind,
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct BufferedFile {
+    data: Vec<u8>,
+}
+
+#[cfg(windows)]
+type PrefetchResult = (usize, io::Result<Option<BufferedFile>>);
+
+#[cfg(windows)]
+fn append_dir_all_prefetched(
+    dst: &mut dyn Write,
+    path: &Path,
+    src_path: &Path,
+    options: BuilderOptions,
+    workers: usize,
+    window: usize,
+    max_buffered_file_size: u64,
+) -> io::Result<()> {
+    if options.follow || workers == 0 || window == 0 || max_buffered_file_size == 0 {
+        return append_dir_all(dst, path, src_path, options);
+    }
+
+    let entries = Arc::new(collect_prefetch_entries(path, src_path)?);
+    if entries.is_empty() {
+        return Ok(());
+    }
+
+    let worker_count = workers.min(entries.len()).max(1);
+    let window = window.max(worker_count).min(entries.len());
+
+    thread::scope(|scope| {
+        let (task_sender, task_receiver) = mpsc::sync_channel::<usize>(window);
+        let task_receiver = Arc::new(Mutex::new(task_receiver));
+        let (result_sender, result_receiver) = mpsc::sync_channel::<PrefetchResult>(window);
+
+        for _ in 0..worker_count {
+            let entries = Arc::clone(&entries);
+            let task_receiver = Arc::clone(&task_receiver);
+            let result_sender = result_sender.clone();
+            scope.spawn(move || loop {
+                let index = match task_receiver.lock() {
+                    Ok(receiver) => match receiver.recv() {
+                        Ok(index) => index,
+                        Err(_) => break,
+                    },
+                    Err(_) => break,
+                };
+                let result = prefetch_entry(&entries[index], max_buffered_file_size);
+                if result_sender.send((index, result)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(result_sender);
+
+        let mut scheduled = 0;
+        while scheduled < window {
+            task_sender
+                .send(scheduled)
+                .map_err(|_| io::Error::other("tar prefetch workers stopped unexpectedly"))?;
+            scheduled += 1;
+        }
+
+        let mut pending = BTreeMap::new();
+        let result = (|| {
+            for index in 0..entries.len() {
+                while !pending.contains_key(&index) {
+                    let (completed_index, completed) = result_receiver.recv().map_err(|_| {
+                        io::Error::other("tar prefetch workers stopped unexpectedly")
+                    })?;
+                    pending.insert(completed_index, completed);
+                }
+
+                let buffered = pending
+                    .remove(&index)
+                    .expect("completed prefetch result should be present")?;
+                append_prefetched_entry(dst, &entries[index], buffered, options)?;
+
+                if scheduled < entries.len() {
+                    task_sender.send(scheduled).map_err(|_| {
+                        io::Error::other("tar prefetch workers stopped unexpectedly")
+                    })?;
+                    scheduled += 1;
+                }
+            }
+            Ok(())
+        })();
+
+        drop(task_sender);
+        drop(result_receiver);
+        result
+    })
+}
+
+#[cfg(windows)]
+fn collect_prefetch_entries(path: &Path, src_path: &Path) -> io::Result<Vec<PrefetchEntry>> {
+    let root_metadata = fs::symlink_metadata(src_path)?;
+    let mut stack = vec![(src_path.to_path_buf(), root_metadata)];
+    let mut entries = Vec::new();
+
+    while let Some((source_path, metadata)) = stack.pop() {
+        let archive_path = path.join(source_path.strip_prefix(src_path).unwrap());
+        let file_type = metadata.file_type();
+
+        if file_type.is_dir() {
+            let mut children = Vec::new();
+            for child in fs::read_dir(&source_path)? {
+                let child = child?;
+                children.push((child.path(), child.metadata()?));
+            }
+            stack.extend(children);
+            if archive_path != Path::new("") {
+                entries.push(PrefetchEntry {
+                    source_path,
+                    archive_path,
+                    metadata,
+                    kind: PrefetchEntryKind::Directory,
+                });
+            }
+        } else if file_type.is_symlink() {
+            let target = fs::read_link(&source_path)?;
+            entries.push(PrefetchEntry {
+                source_path,
+                archive_path,
+                metadata,
+                kind: PrefetchEntryKind::Symlink(target),
+            });
+        } else if file_type.is_file() {
+            entries.push(PrefetchEntry {
+                source_path,
+                archive_path,
+                metadata,
+                kind: PrefetchEntryKind::File,
+            });
+        } else {
+            return Err(other(&format!(
+                "{} has unknown file type",
+                source_path.display()
+            )));
+        }
+    }
+
+    Ok(entries)
+}
+
+#[cfg(windows)]
+fn prefetch_entry(
+    entry: &PrefetchEntry,
+    max_buffered_file_size: u64,
+) -> io::Result<Option<BufferedFile>> {
+    if !matches!(entry.kind, PrefetchEntryKind::File)
+        || entry.metadata.len() > max_buffered_file_size
+        || entry.metadata.len() > usize::MAX as u64
+    {
+        return Ok(None);
+    }
+
+    let expected_size = entry.metadata.len() as usize;
+    let file = fs::File::open(&entry.source_path)?;
+    let mut data = Vec::with_capacity(expected_size);
+    file.take(expected_size as u64).read_to_end(&mut data)?;
+    if data.len() != expected_size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "{} changed size while it was being archived (expected {} bytes, read {})",
+                entry.source_path.display(),
+                expected_size,
+                data.len()
+            ),
+        ));
+    }
+    Ok(Some(BufferedFile { data }))
+}
+
+#[cfg(windows)]
+fn append_prefetched_entry(
+    dst: &mut dyn Write,
+    entry: &PrefetchEntry,
+    buffered: Option<BufferedFile>,
+    options: BuilderOptions,
+) -> io::Result<()> {
+    match (&entry.kind, buffered) {
+        (PrefetchEntryKind::Directory, None) => append_fs(
+            dst,
+            &entry.archive_path,
+            &entry.metadata,
+            options.mode,
+            options.preserve_absolute,
+            None,
+        ),
+        (PrefetchEntryKind::Symlink(target), None) => append_fs(
+            dst,
+            &entry.archive_path,
+            &entry.metadata,
+            options.mode,
+            options.preserve_absolute,
+            Some(target),
+        ),
+        (PrefetchEntryKind::File, Some(buffered)) => {
+            append_buffered_file(dst, entry, buffered, options)
+        }
+        (PrefetchEntryKind::File, None) => append_file(
+            dst,
+            &entry.archive_path,
+            &mut fs::File::open(&entry.source_path)?,
+            options,
+        ),
+        _ => Err(io::Error::other("invalid tar prefetch result")),
+    }
+}
+
+#[cfg(windows)]
+fn append_buffered_file(
+    dst: &mut dyn Write,
+    entry: &PrefetchEntry,
+    buffered: BufferedFile,
+    options: BuilderOptions,
+) -> io::Result<()> {
+    let mut header = Header::new_gnu();
+    prepare_header_path(
+        dst,
+        &mut header,
+        &entry.archive_path,
+        options.preserve_absolute,
+    )?;
+    header.set_metadata_in_mode(&entry.metadata, options.mode);
+    header.set_cksum();
+    dst.write_all(header.as_bytes())?;
+    let len = copy_with_adaptive_buffer(
+        &mut buffered.data.as_slice(),
+        dst,
+        entry.metadata.len(),
+    )?;
+    pad_zeroes(dst, len)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

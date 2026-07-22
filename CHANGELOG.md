@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0
+
+- Added a Windows-specific, bounded parallel read-ahead pipeline for directory
+  archives while preserving ordered tar output.
+- Up to 16 I/O workers prefetch files of 16 MiB or smaller through a 128-entry
+  window; larger files continue to stream directly without a temporary file.
+- Reused directory-enumeration metadata and detected files truncated during
+  prefetch instead of producing an invalid tar entry.
+- Kept Zstandard multithreading, direct destination output, checksums, and
+  cancellation cleanup unchanged.
+
 ## 0.4.0
 
 - Added optional low-overhead `--progress` telemetry for processed bytes,
