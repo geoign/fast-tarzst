@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.0
+
+- Reworked the read-ahead pipeline: files of every size now stream through
+  the worker pool in chunks (4-16 MiB), removing the throughput cliff above
+  the former 16 MiB whole-buffer limit.
+- Read-ahead buffers are pooled and reused for the whole archive run instead
+  of being allocated and freed per file.
+- The directory scan now streams entries into the pipeline instead of
+  collecting the whole tree first, so compression starts immediately and
+  Ctrl+C stays responsive during the scan.
+- Entries are now written as their data becomes ready, which hides the
+  latency of slow individual files; the new `--ordered` flag restores the
+  previous deterministic scan order when byte-identical archives are needed.
+- I/O worker count, prefetch memory budget, and chunk size now scale with
+  logical CPUs and total RAM, and can be overridden with the
+  `FAST_TARZST_IO_WORKERS`, `FAST_TARZST_BUDGET_MB`, and
+  `FAST_TARZST_CHUNK_MB` environment variables.
+
 ## 0.5.0
 
 - Added a Windows-specific, bounded parallel read-ahead pipeline for directory
