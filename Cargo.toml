@@ -1,6 +1,6 @@
 [package]
 name = "fast-tarzst"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Fast, multithreaded tar.zst archiver for Windows"
 license = "MIT"
@@ -12,6 +12,12 @@ ctrlc = "3"
 dunce = "1"
 tar = "0.4"
 zstd = { version = "0.13", features = ["zstdmt"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+] }
 
 [patch.crates-io]
 tar = { path = "vendor/tar" }

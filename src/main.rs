@@ -17,9 +17,15 @@ const MIN_COMPRESSION_LEVEL: i32 = 1;
 const MAX_COMPRESSION_LEVEL: i32 = 19;
 const OUTPUT_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_IO_WORKERS: usize = 16;
-const PREFETCH_WINDOW: usize = 128;
-const MAX_BUFFERED_FILE_SIZE: u64 = 16 * 1024 * 1024;
+const SMALL_FILE_MAX: usize = 1024 * 1024;
+const MIN_IO_WORKERS: usize = 16;
+const MAX_IO_WORKERS: usize = 64;
+const MIN_PREFETCH_BUDGET: u64 = 512 * 1024 * 1024;
+const MAX_PREFETCH_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
+const FALLBACK_PREFETCH_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
+const ENV_IO_WORKERS: &str = "FAST_TARZST_IO_WORKERS";
+const ENV_BUDGET_MB: &str = "FAST_TARZST_BUDGET_MB";
+const ENV_CHUNK_MB: &str = "FAST_TARZST_CHUNK_MB";
 
 fn main() -> ExitCode {
     match run() {
@@ -51,11 +57,19 @@ fn run() -> Result<()> {
     install_cancel_handler(Arc::clone(&cancelled))?;
 
     let workers = logical_worker_count();
-    let io_workers = io_worker_count();
+    let tuning = resolve_io_tuning()?;
+    let order_note = if arguments.ordered {
+        ", エントリ順序保持"
+    } else {
+        ""
+    };
     eprintln!(
-        "作成中: {} (zstd Lv.{}, {workers}圧縮スレッド, {io_workers}先読みスレッド)",
+        "作成中: {} (zstd Lv.{}, {workers}圧縮スレッド, {}先読みスレッド, 先読み上限 {} MiB, チャンク {} MiB{order_note})",
         output_path.display(),
-        arguments.level
+        arguments.level,
+        tuning.io_workers,
+        tuning.budget_bytes / (1024 * 1024),
+        tuning.chunk_bytes / (1024 * 1024),
     );
 
     let archive_result = create_archive(
@@ -64,6 +78,8 @@ fn run() -> Result<()> {
         output_file,
         arguments.level,
         workers,
+        &tuning,
+        arguments.ordered,
         arguments.progress,
         Arc::clone(&cancelled),
     );
@@ -88,6 +104,7 @@ struct Arguments {
     destination: OsString,
     level: i32,
     progress: bool,
+    ordered: bool,
 }
 
 fn parse_arguments() -> Result<Option<Arguments>> {
@@ -115,6 +132,7 @@ where
 
     let mut level = DEFAULT_COMPRESSION_LEVEL;
     let mut progress = false;
+    let mut ordered = false;
     let mut paths = Vec::new();
     let mut index = 0;
     let mut parse_options = true;
@@ -130,6 +148,8 @@ where
             level = parse_compression_level(value)?;
         } else if parse_options && argument == OsStr::new("--progress") {
             progress = true;
+        } else if parse_options && argument == OsStr::new("--ordered") {
+            ordered = true;
         } else if parse_options {
             if let Some(value) = argument
                 .to_str()
@@ -160,12 +180,13 @@ where
         destination: paths[1].clone(),
         level,
         progress,
+        ordered,
     }))
 }
 
 fn print_usage(program: &OsStr) {
     eprintln!(
-        "使用方法: {} [--level {MIN_COMPRESSION_LEVEL}-{MAX_COMPRESSION_LEVEL}] [--progress] <圧縮元ディレクトリ> <保存先ディレクトリ>",
+        "使用方法: {} [--level {MIN_COMPRESSION_LEVEL}-{MAX_COMPRESSION_LEVEL}] [--progress] [--ordered] <圧縮元ディレクトリ> <保存先ディレクトリ>",
         Path::new(program)
             .file_name()
             .unwrap_or(program)
@@ -248,11 +269,93 @@ fn logical_worker_count() -> u32 {
         .min(u32::MAX as usize) as u32
 }
 
-fn io_worker_count() -> usize {
-    std::thread::available_parallelism()
+/// Resolved sizes for the read-ahead pipeline. Defaults scale with the
+/// machine (logical CPUs and total RAM); each knob can be overridden with an
+/// environment variable for latency-bound sources such as network drives.
+#[derive(Clone, Copy)]
+struct IoTuning {
+    io_workers: usize,
+    budget_bytes: usize,
+    chunk_bytes: usize,
+    small_file_max: usize,
+}
+
+fn resolve_io_tuning() -> Result<IoTuning> {
+    let logical = std::thread::available_parallelism()
         .map(|count| count.get())
-        .unwrap_or(1)
-        .min(MAX_IO_WORKERS)
+        .unwrap_or(1);
+
+    let io_workers = match env_override_usize(ENV_IO_WORKERS)? {
+        Some(0) => bail!("{ENV_IO_WORKERS} には 1 以上の整数を指定してください"),
+        Some(value) => value,
+        None => (logical * 2).clamp(MIN_IO_WORKERS, MAX_IO_WORKERS),
+    };
+
+    let budget_bytes = match env_override_usize(ENV_BUDGET_MB)? {
+        Some(0) => bail!("{ENV_BUDGET_MB} には 1 以上の整数を指定してください"),
+        Some(value) => value.saturating_mul(1024 * 1024),
+        None => default_prefetch_budget(),
+    };
+
+    let chunk_bytes = match env_override_usize(ENV_CHUNK_MB)? {
+        Some(0) => bail!("{ENV_CHUNK_MB} には 1 以上の整数を指定してください"),
+        Some(value) => value.saturating_mul(1024 * 1024),
+        None => default_chunk_bytes(budget_bytes),
+    };
+
+    Ok(IoTuning {
+        io_workers,
+        budget_bytes,
+        chunk_bytes,
+        small_file_max: SMALL_FILE_MAX,
+    })
+}
+
+fn env_override_usize(name: &str) -> Result<Option<usize>> {
+    let Some(value) = env::var_os(name) else {
+        return Ok(None);
+    };
+    let display = value.to_string_lossy();
+    let parsed = display
+        .parse::<usize>()
+        .with_context(|| format!("{name} には整数を指定してください: {display}"))?;
+    Ok(Some(parsed))
+}
+
+fn default_prefetch_budget() -> usize {
+    let budget = total_physical_memory()
+        .map(|total| total / 8)
+        .unwrap_or(FALLBACK_PREFETCH_BUDGET)
+        .clamp(MIN_PREFETCH_BUDGET, MAX_PREFETCH_BUDGET);
+    budget.min(usize::MAX as u64) as usize
+}
+
+fn default_chunk_bytes(budget_bytes: usize) -> usize {
+    const GIB: usize = 1024 * 1024 * 1024;
+    const MIB: usize = 1024 * 1024;
+    if budget_bytes >= 2 * GIB {
+        16 * MIB
+    } else if budget_bytes >= GIB {
+        8 * MIB
+    } else {
+        4 * MIB
+    }
+}
+
+#[cfg(windows)]
+fn total_physical_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `status` is a valid out buffer whose dwLength field is set.
+    let succeeded = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (succeeded != 0).then_some(status.ullTotalPhys)
+}
+
+#[cfg(not(windows))]
+fn total_physical_memory() -> Option<u64> {
+    None
 }
 
 fn install_cancel_handler(cancelled: Arc<AtomicBool>) -> Result<()> {
@@ -268,6 +371,8 @@ fn create_archive(
     output_file: File,
     compression_level: i32,
     workers: u32,
+    tuning: &IoTuning,
+    preserve_order: bool,
     show_progress: bool,
     cancelled: Arc<AtomicBool>,
 ) -> Result<()> {
@@ -293,15 +398,19 @@ fn create_archive(
     let counted_encoder = CountingWriter::new(encoder, input_bytes);
     let interruptible_encoder = InterruptibleWriter::new(counted_encoder, Arc::clone(&cancelled));
     let mut archive = tar::Builder::new(interruptible_encoder);
-    let io_workers = io_worker_count();
     archive.follow_symlinks(false);
     archive
         .append_dir_all_prefetched(
             Path::new(archive_root),
             source,
-            io_workers,
-            PREFETCH_WINDOW,
-            MAX_BUFFERED_FILE_SIZE,
+            &tar::PrefetchConfig {
+                workers: tuning.io_workers,
+                budget_bytes: tuning.budget_bytes,
+                chunk_bytes: tuning.chunk_bytes,
+                small_file_max: tuning.small_file_max,
+                preserve_order,
+                cancel: Some(Arc::clone(&cancelled)),
+            },
         )
         .with_context(|| format!("圧縮元の読み込みに失敗しました: {}", source.display()))?;
     archive.finish().context("tarストリームを完了できません")?;
@@ -445,6 +554,15 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Read;
 
+    fn test_tuning() -> IoTuning {
+        IoTuning {
+            io_workers: 4,
+            budget_bytes: 8 * 1024 * 1024,
+            chunk_bytes: 1024 * 1024,
+            small_file_max: 256 * 1024,
+        }
+    }
+
     #[test]
     fn creates_readable_archive_with_the_source_directory_at_the_root() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -457,7 +575,8 @@ mod tests {
             source.join("nested").join("image.bin"),
             [0_u8, 1, 2, 3, 255],
         )?;
-        let large_contents = vec![0x5a_u8; MAX_BUFFERED_FILE_SIZE as usize + 1];
+        // Spans several read-ahead chunks with the tuning above.
+        let large_contents = vec![0x5a_u8; 2 * 1024 * 1024 + 1];
         fs::write(source.join("large.bin"), &large_contents)?;
         for index in 0..257 {
             fs::write(
@@ -474,6 +593,8 @@ mod tests {
             output_file,
             DEFAULT_COMPRESSION_LEVEL,
             logical_worker_count(),
+            &test_tuning(),
+            true,
             false,
             Arc::new(AtomicBool::new(false)),
         )?;
@@ -538,6 +659,16 @@ mod tests {
                 .context("arguments should be present")?;
 
         assert!(arguments.progress);
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_ordered_output() -> Result<()> {
+        let arguments =
+            parse_arguments_from(["fast-tarzst", "--ordered", r"C:\input", r"D:\output"])?
+                .context("arguments should be present")?;
+
+        assert!(arguments.ordered);
         Ok(())
     }
 
