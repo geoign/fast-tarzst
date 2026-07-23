@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.1
+
+- Fixed archive corruption in the default (unordered) emit mode: directory,
+  symlink, and empty-file headers scanned while a chunked file entry was only
+  partially written were emitted into the middle of that entry's data region,
+  shifting all subsequent tar framing by 512 bytes ("Damaged tar archive /
+  bad header checksum" on extraction). Such entries are now deferred until
+  the writer is between entries. `--ordered` mode was unaffected.
+- Added a regression test that archives a multi-chunk file while the scanner
+  is still streaming directory entries.
+
 ## 0.6.0
 
 - Reworked the read-ahead pipeline: files of every size now stream through

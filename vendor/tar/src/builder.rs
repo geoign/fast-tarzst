@@ -1317,6 +1317,12 @@ mod prefetch {
         dispatch_queue: VecDeque<usize>,
         ready_to_stream: BTreeSet<usize>,
         streaming: Option<usize>,
+        /// Unordered mode only: entries that carry no chunk data
+        /// (directories, symlinks, empty files) scanned while a file entry
+        /// was partially written. Writing them immediately would land inside
+        /// that entry's data region, so they wait here until the writer is
+        /// between entries.
+        deferred: VecDeque<ScannedEntry>,
     }
 
     pub(super) fn append(
@@ -1397,6 +1403,7 @@ mod prefetch {
                 dispatch_queue: VecDeque::new(),
                 ready_to_stream: BTreeSet::new(),
                 streaming: None,
+                deferred: VecDeque::new(),
             };
 
             let result = pipeline.run(&event_receiver, &task_sender);
@@ -1573,6 +1580,7 @@ mod prefetch {
                     && self.pending.is_empty()
                     && self.streaming.is_none()
                     && self.scan_order.is_empty()
+                    && self.deferred.is_empty()
                 {
                     return Ok(());
                 }
@@ -1620,6 +1628,8 @@ mod prefetch {
                     if self.preserve_order {
                         self.scan_order.push_back(entry.index);
                         self.pending.insert(entry.index, PendingEntry::Metadata(entry));
+                    } else if self.streaming.is_some() {
+                        self.deferred.push_back(entry);
                     } else {
                         self.write_metadata_entry(&entry)?;
                     }
@@ -1633,9 +1643,14 @@ mod prefetch {
                         len.div_ceil(self.chunk_capacity as u64)
                     };
                     if chunks_total == 0 && !self.preserve_order {
-                        // Empty files carry no data; write them immediately.
-                        write_file_header(self.dst, &entry, self.options)?;
-                        pad_zeroes(self.dst, 0)?;
+                        // Empty files carry no data; write them as soon as
+                        // the writer is between entries.
+                        if self.streaming.is_some() {
+                            self.deferred.push_back(entry);
+                        } else {
+                            write_file_header(self.dst, &entry, self.options)?;
+                            pad_zeroes(self.dst, 0)?;
+                        }
                         return Ok(());
                     }
                     let index = entry.index;
@@ -1714,6 +1729,7 @@ mod prefetch {
                 }
             } else {
                 if self.streaming.is_none() {
+                    self.drain_deferred()?;
                     if let Some(&index) = self.ready_to_stream.iter().next() {
                         self.ready_to_stream.remove(&index);
                         self.streaming = Some(index);
@@ -1727,6 +1743,24 @@ mod prefetch {
                 if let Some(index) = self.streaming {
                     if self.write_file_progress(index)? {
                         self.streaming = None;
+                        self.drain_deferred()?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// Writes out entries held back while a file entry was partially
+        /// written. Must only be called while the writer is between entries.
+        fn drain_deferred(&mut self) -> io::Result<()> {
+            while let Some(entry) = self.deferred.pop_front() {
+                match entry.kind {
+                    ScannedKind::File => {
+                        write_file_header(self.dst, &entry, self.options)?;
+                        pad_zeroes(self.dst, 0)?;
+                    }
+                    ScannedKind::Directory | ScannedKind::Symlink(_) => {
+                        self.write_metadata_entry(&entry)?;
                     }
                 }
             }
