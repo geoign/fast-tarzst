@@ -1,93 +1,122 @@
 # fast-tarzst
 
-Windows向けの高速な `tar.zst` 作成CLIです。指定ディレクトリをtarストリームとして生成しながら、選択したZstandard圧縮レベルで直接圧縮します。tar中間ファイルは作成しません。
+*Languages: **English** | [日本語](README.ja.md)*
 
-## 特徴
+A fast `tar.zst` archiver CLI for Windows. It generates the tar stream for a
+given directory and compresses it directly at the selected Zstandard level. No
+intermediate tar file is created.
 
-- Zstandard圧縮レベル1～19（既定は2）
-- 利用可能な全論理CPUを圧縮ワーカーに使用
-- 指定した保存先へ `.tar.zst` を直接書き込み
-- tar生成とZstandard圧縮をオンザフライで実行
-- 指定ディレクトリ本体をアーカイブの最上位に格納
-- Zstandardフレームチェックサムを付与
-- 論理CPU数に応じた16～64本のI/Oワーカーがあらゆるサイズのファイルを並列先読み
-- 大きなファイルもチャンク分割で読み出すため、ファイルサイズによる並列度の低下がありません
-- 先読みメモリは物理メモリの8分の1（512 MiB～4 GiB）を上限とするバイト単位のバジェットで管理
-- 先読みバッファはアーカイブ処理中プールして再利用（ファイルごとの確保・破棄を回避）
-- ディレクトリ走査と圧縮を並行実行（事前スキャン待ちなし）
-- 既定ではデータが読めたものから書き出す完了順排出。`--ordered`で従来の決定的順序に固定できます
-- Ctrl+Cおよび通常エラー時に途中ファイルを削除（走査中・先読み中を含め全段階でキャンセル可能）
-- NTFSのACLおよび代替データストリームは保存対象外
+## Features
 
-## 使用方法
+- Zstandard compression levels 1 through 19 (default 2)
+- All available logical CPUs are used by the compression workers
+- Writes the `.tar.zst` straight to the destination you name
+- Tar generation and Zstandard compression run on the fly
+- The source directory itself is stored at the archive root
+- A Zstandard frame checksum is generated
+- 16 to 64 I/O workers, scaled to logical CPU count, read files of every size ahead in parallel
+- Large files are read in chunks, so parallelism no longer drops off with file size
+- Read-ahead memory is bounded by a byte budget defaulting to one eighth of physical RAM (512 MiB to 4 GiB)
+- Read-ahead buffers are pooled and reused for the whole run instead of being allocated per file
+- The directory scan runs concurrently with compression, so there is no pre-scan wait
+- Entries are written as their data becomes ready by default; `--ordered` restores the previous deterministic order
+- Partial output is deleted on Ctrl+C and on ordinary errors, and cancellation works at every stage including the scan and read-ahead
+- NTFS ACLs and alternate data streams are not preserved
 
-```powershell
-fast-tarzst.exe "C:\圧縮元" "D:\保存先"
-```
-
-圧縮レベルを指定する場合：
+## Usage
 
 ```powershell
-fast-tarzst.exe --level 10 "C:\圧縮元" "D:\保存先"
+fast-tarzst.exe "C:\source" "D:\destination"
 ```
 
-エントリの書き出し順を従来の決定的順序（走査順）に固定する場合：
+To select a compression level:
 
 ```powershell
-fast-tarzst.exe --ordered "C:\圧縮元" "D:\保存先"
+fast-tarzst.exe --level 10 "C:\source" "D:\destination"
 ```
 
-既定の完了順排出では、アーカイブ内のエントリ順が実行ごとに変わる可能性があります。含まれるファイルとメタデータは同一で、展開結果にも違いはありませんが、同一入力からバイト単位で同一のアーカイブを得たい場合は `--ordered` を指定してください。
-
-処理済み容量、出力容量、経過時間を1秒ごとに機械可読形式で出力する場合：
+To pin entry emission to the previous deterministic order (scan order):
 
 ```powershell
-fast-tarzst.exe --progress "C:\圧縮元" "D:\保存先"
+fast-tarzst.exe --ordered "C:\source" "D:\destination"
 ```
 
-進捗表示は割合や残り時間ではなく、実際に処理した容量を報告します。`--progress`を指定しない場合、監視スレッドやカウンターは作成しません。
+With the default completion-order emission, entry order inside the archive may
+differ between runs. The files and metadata are identical and extraction
+results do not differ, but pass `--ordered` when you need a byte-identical
+archive from identical input.
 
-先読みの並列度とメモリ量は環境に応じて自動調整されますが、環境変数で上書きできます。
+To report processed size, output size, and elapsed time once per second in a
+machine-readable form:
 
-- `FAST_TARZST_IO_WORKERS`：先読みスレッド数（既定は論理CPUの2倍、16～64の範囲）
-- `FAST_TARZST_BUDGET_MB`：先読みメモリ上限（MiB単位、既定は物理メモリの8分の1で512～4096の範囲）
-- `FAST_TARZST_CHUNK_MB`：大きなファイルの読み出しチャンク（MiB単位、既定はバジェットに応じて4～16）
+```powershell
+fast-tarzst.exe --progress "C:\source" "D:\destination"
+```
 
-ネットワークドライブやクラウドストレージのようにファイルを開く遅延が大きい環境では、`FAST_TARZST_IO_WORKERS` を増やすと効果的です。
+Progress reports the size actually processed rather than a percentage or a
+time remaining. Without `--progress`, no monitoring thread or counter is
+created.
 
-出力名は次の形式で自動生成されます。
+Read-ahead parallelism and memory scale to the machine automatically, and can
+be overridden with environment variables:
+
+- `FAST_TARZST_IO_WORKERS`: read-ahead thread count (default twice the logical CPU count, clamped to 16-64)
+- `FAST_TARZST_BUDGET_MB`: read-ahead memory ceiling in MiB (default one eighth of physical RAM, clamped to 512-4096)
+- `FAST_TARZST_CHUNK_MB`: read chunk for large files in MiB (default 4-16 depending on the budget)
+
+Raising `FAST_TARZST_IO_WORKERS` helps where opening a file is slow, such as
+network drives and cloud storage.
+
+Output names are generated in this form:
 
 ```text
-圧縮元名_YYYYMMDD-HHMMSS.tar.zst
+source-name_YYYYMMDD-HHMMSS.tar.zst
 ```
 
-同じ秒に同名ファイルが存在する場合は `_1`、`_2` のような連番を追加し、既存ファイルを上書きしません。
+If a file of the same name already exists for the same second, a suffix such
+as `_1` or `_2` is appended; existing files are never overwritten.
 
-保存先が圧縮元と同じ場所、または圧縮元の配下にある場合は、作成中のアーカイブを取り込まないよう処理を拒否します。
+If the destination is the source itself or lies below it, the run is refused
+so that the archive being written cannot be swallowed into itself.
 
-## Linuxでの展開
+## Extracting on Linux
 
-GNU tarが使用する `zstd` コマンドを導入したうえで展開します。
+Install the `zstd` command that GNU tar uses, then extract:
 
 ```bash
 sudo apt-get install zstd
-tar --zstd -xf 圧縮元名_YYYYMMDD-HHMMSS.tar.zst
+tar --zstd -xf source-name_YYYYMMDD-HHMMSS.tar.zst
 ```
 
-## ビルド
+## Building
 
 ```powershell
 cargo build --release
 ```
 
-生成物は `target\release\fast-tarzst.exe` です。実行時にRustや外部の `tar.exe`、`zstd.exe`は必要ありません。
+The result is `target\release\fast-tarzst.exe`. Neither Rust nor an external
+`tar.exe` or `zstd.exe` is needed at run time.
 
-tar生成には同梱した`tar` crate 0.4.46を使用します。ローカルパッチにより、Windowsでは複数のI/Oワーカーが全サイズのファイルをチャンク単位で先読みします。tarへの書き込み自体は単一スレッドが担当し、Zstandard圧縮は全論理CPUを利用します。tar中間ファイルは作成せず、アーカイブ形式や展開互換性は通常のtar.zstと同じです。
+Tar generation uses the bundled `tar` crate 0.4.46. A local patch has multiple
+I/O workers read files of every size ahead in chunks on Windows. Writing into
+the tar stream itself is handled by a single thread, and Zstandard compression
+uses all logical CPUs. No intermediate tar file is created, and the archive
+format and extraction compatibility are the same as any other tar.zst.
 
-## 注意事項
+## Notes
 
-- 先読みメモリの上限は既定で物理メモリの8分の1（512 MiB～4 GiB）です。実際の使用量はファイルサイズの分布に応じて変わります。
-- 既定の完了順排出では、アーカイブ内のエントリ順序は非決定的です。バイト単位の再現性が必要な場合は `--ordered` を指定してください。
-- 処理中に圧縮元のファイルが変更された場合、アーカイブ全体の一貫性は保証されません。読み込み中にサイズが変化したファイルはエラーとして検出します。
-- 電源断やプロセスの強制終了では、途中まで書かれた `.tar.zst` が残る場合があります。
-- シンボリックリンクおよびジャンクションは追跡せず、リンクとして格納します。
+- The read-ahead memory ceiling defaults to one eighth of physical RAM (512 MiB to 4 GiB). Actual use varies with the file size distribution.
+- With the default completion-order emission, entry order inside the archive is nondeterministic. Pass `--ordered` when byte-level reproducibility is required.
+- If source files change during a run, whole-archive consistency is not guaranteed. Files whose size changes while being read are detected as errors.
+- A power loss or a forced process termination can leave a partially written `.tar.zst` behind.
+- Symlinks and junctions are not followed; they are stored as links.
+
+## Related project
+
+- [WinQuickZst](https://github.com/geoign/winquickzst) — an Explorer right-click GUI tool that bundles this CLI as its engine.
+
+## License
+
+MIT ([LICENSE](LICENSE)), except for `vendor/tar`, which is a modified copy of
+the third-party `tar` crate and remains under MIT OR Apache-2.0. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
