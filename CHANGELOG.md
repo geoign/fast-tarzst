@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.2
+
+- Fixed a hang when cancelling an archive. The tar writer could retry a
+  cancelled write indefinitely, preventing partial output from being deleted.
+- Validate I/O settings and install the cancellation handler before creating
+  the output file. Reject memory settings that overflow when converted to bytes.
+- Honor the read-ahead budget even with many workers or a single buffer.
+  Count idle buffers against the same limit and initialize bytes before reads.
+- Bound the number of scanned entries waiting for the writer, and drain ready
+  files without waiting for another event in unordered mode.
+- Check the file length after reading the last chunk to detect growth as well
+  as truncation. Include the source path in file open and read errors.
+- Skip progress counters when `--progress` is off.
+- Use PAX records for non-ASCII paths and link targets to prevent Windows
+  tar from decoding UTF-8 names using the local code page.
+
 ## 0.6.1
 
 - Fixed archive corruption in the default (unordered) emit mode: directory,

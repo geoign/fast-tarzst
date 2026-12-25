@@ -52,37 +52,34 @@ fn run() -> Result<()> {
         .context("ドライブのルート自体は圧縮元に指定できません")?
         .to_os_string();
 
-    let (output_path, output_file) = create_output_file(&destination, &archive_root)?;
+    let options = ArchiveOptions {
+        compression_level: arguments.level,
+        workers: logical_worker_count(),
+        tuning: resolve_io_tuning()?,
+        preserve_order: arguments.ordered,
+        show_progress: arguments.progress,
+    };
     let cancelled = Arc::new(AtomicBool::new(false));
     install_cancel_handler(Arc::clone(&cancelled))?;
 
-    let workers = logical_worker_count();
-    let tuning = resolve_io_tuning()?;
+    let (output_path, output_file) = create_output_file(&destination, &archive_root)?;
+    let tuning = &options.tuning;
     let order_note = if arguments.ordered {
         ", エントリ順序保持"
     } else {
         ""
     };
     eprintln!(
-        "作成中: {} (zstd Lv.{}, {workers}圧縮スレッド, {}先読みスレッド, 先読み上限 {} MiB, チャンク {} MiB{order_note})",
+        "作成中: {} (zstd Lv.{}, {}圧縮スレッド, {}先読みスレッド, 先読み上限 {} MiB, チャンク {} MiB{order_note})",
         output_path.display(),
         arguments.level,
+        options.workers,
         tuning.io_workers,
         tuning.budget_bytes / (1024 * 1024),
         tuning.chunk_bytes / (1024 * 1024),
     );
 
-    let archive_result = create_archive(
-        &source,
-        &archive_root,
-        output_file,
-        arguments.level,
-        workers,
-        &tuning,
-        arguments.ordered,
-        arguments.progress,
-        Arc::clone(&cancelled),
-    );
+    let archive_result = create_archive(&source, &archive_root, output_file, &options, cancelled);
 
     if let Err(error) = archive_result {
         if let Err(cleanup_error) = fs::remove_file(&output_path)
@@ -99,6 +96,7 @@ fn run() -> Result<()> {
     println!("{}", output_path.display());
     Ok(())
 }
+
 struct Arguments {
     source: OsString,
     destination: OsString,
@@ -206,6 +204,7 @@ fn parse_compression_level(value: &OsStr) -> Result<i32> {
     }
     Ok(level)
 }
+
 fn canonical_directory(path: &OsStr, label: &str) -> Result<PathBuf> {
     let original = Path::new(path);
     let canonical = dunce::canonicalize(original)
@@ -291,17 +290,10 @@ fn resolve_io_tuning() -> Result<IoTuning> {
         None => (logical * 2).clamp(MIN_IO_WORKERS, MAX_IO_WORKERS),
     };
 
-    let budget_bytes = match env_override_usize(ENV_BUDGET_MB)? {
-        Some(0) => bail!("{ENV_BUDGET_MB} には 1 以上の整数を指定してください"),
-        Some(value) => value.saturating_mul(1024 * 1024),
-        None => default_prefetch_budget(),
-    };
-
-    let chunk_bytes = match env_override_usize(ENV_CHUNK_MB)? {
-        Some(0) => bail!("{ENV_CHUNK_MB} には 1 以上の整数を指定してください"),
-        Some(value) => value.saturating_mul(1024 * 1024),
-        None => default_chunk_bytes(budget_bytes),
-    };
+    let budget_bytes = env_override_bytes(ENV_BUDGET_MB)?.unwrap_or_else(default_prefetch_budget);
+    let chunk_bytes = env_override_bytes(ENV_CHUNK_MB)?
+        .unwrap_or_else(|| default_chunk_bytes(budget_bytes))
+        .min(budget_bytes);
 
     Ok(IoTuning {
         io_workers,
@@ -309,6 +301,20 @@ fn resolve_io_tuning() -> Result<IoTuning> {
         chunk_bytes,
         small_file_max: SMALL_FILE_MAX,
     })
+}
+
+fn env_override_bytes(name: &str) -> Result<Option<usize>> {
+    let Some(mib) = env_override_usize(name)? else {
+        return Ok(None);
+    };
+    if mib == 0 {
+        bail!("{name} には 1 以上の整数を指定してください");
+    }
+    let bytes = mib
+        .checked_mul(1024 * 1024)
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .with_context(|| format!("{name} の値が大きすぎます: {mib}"))?;
+    Ok(Some(bytes))
 }
 
 fn env_override_usize(name: &str) -> Result<Option<usize>> {
@@ -365,37 +371,40 @@ fn install_cancel_handler(cancelled: Arc<AtomicBool>) -> Result<()> {
     .context("Ctrl+Cハンドラーを設定できません")
 }
 
+struct ArchiveOptions {
+    compression_level: i32,
+    workers: u32,
+    tuning: IoTuning,
+    preserve_order: bool,
+    show_progress: bool,
+}
+
 fn create_archive(
     source: &Path,
     archive_root: &OsStr,
     output_file: File,
-    compression_level: i32,
-    workers: u32,
-    tuning: &IoTuning,
-    preserve_order: bool,
-    show_progress: bool,
+    options: &ArchiveOptions,
     cancelled: Arc<AtomicBool>,
 ) -> Result<()> {
-    let input_bytes = Arc::new(AtomicU64::new(0));
-    let output_bytes = Arc::new(AtomicU64::new(0));
-    let mut progress_reporter = ProgressReporter::start(
-        show_progress,
-        Arc::clone(&input_bytes),
-        Arc::clone(&output_bytes),
-    );
+    let tuning = &options.tuning;
+    let progress = options
+        .show_progress
+        .then(ProgressReporter::start)
+        .transpose()?;
 
     let buffered_output = BufWriter::with_capacity(OUTPUT_BUFFER_SIZE, output_file);
-    let counted_output = CountingWriter::new(buffered_output, output_bytes);
-    let mut encoder = zstd::stream::write::Encoder::new(counted_output, compression_level)
+    let counted_output =
+        CountingWriter::new(buffered_output, progress.as_ref().map(|p| &*p.output_bytes));
+    let mut encoder = zstd::stream::write::Encoder::new(counted_output, options.compression_level)
         .context("Zstandardエンコーダーを初期化できません")?;
     encoder
-        .multithread(workers)
+        .multithread(options.workers)
         .context("Zstandardのマルチスレッド圧縮を有効にできません")?;
     encoder
         .include_checksum(true)
         .context("Zstandardチェックサムを有効にできません")?;
 
-    let counted_encoder = CountingWriter::new(encoder, input_bytes);
+    let counted_encoder = CountingWriter::new(encoder, progress.as_ref().map(|p| &*p.input_bytes));
     let interruptible_encoder = InterruptibleWriter::new(counted_encoder, Arc::clone(&cancelled));
     let mut archive = tar::Builder::new(interruptible_encoder);
     archive.follow_symlinks(false);
@@ -408,7 +417,7 @@ fn create_archive(
                 budget_bytes: tuning.budget_bytes,
                 chunk_bytes: tuning.chunk_bytes,
                 small_file_max: tuning.small_file_max,
-                preserve_order,
+                preserve_order: options.preserve_order,
                 cancel: Some(Arc::clone(&cancelled)),
             },
         )
@@ -430,17 +439,19 @@ fn create_archive(
     buffered_output
         .flush()
         .context("出力ファイルへ書き込めません")?;
-    progress_reporter.stop();
+    if cancelled.load(Ordering::Relaxed) {
+        bail!("処理がキャンセルされました");
+    }
     Ok(())
 }
 
-struct CountingWriter<W> {
+struct CountingWriter<'a, W> {
     inner: W,
-    bytes: Arc<AtomicU64>,
+    bytes: Option<&'a AtomicU64>,
 }
 
-impl<W> CountingWriter<W> {
-    fn new(inner: W, bytes: Arc<AtomicU64>) -> Self {
+impl<'a, W> CountingWriter<'a, W> {
+    fn new(inner: W, bytes: Option<&'a AtomicU64>) -> Self {
         Self { inner, bytes }
     }
 
@@ -449,10 +460,12 @@ impl<W> CountingWriter<W> {
     }
 }
 
-impl<W: Write> Write for CountingWriter<W> {
+impl<W: Write> Write for CountingWriter<'_, W> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         let written = self.inner.write(buffer)?;
-        self.bytes.fetch_add(written as u64, Ordering::Relaxed);
+        if let Some(bytes) = self.bytes {
+            bytes.fetch_add(written as u64, Ordering::Relaxed);
+        }
         Ok(written)
     }
 
@@ -462,51 +475,48 @@ impl<W: Write> Write for CountingWriter<W> {
 }
 
 struct ProgressReporter {
+    input_bytes: Arc<AtomicU64>,
+    output_bytes: Arc<AtomicU64>,
     stop_sender: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ProgressReporter {
-    fn start(enabled: bool, input_bytes: Arc<AtomicU64>, output_bytes: Arc<AtomicU64>) -> Self {
-        if !enabled {
-            return Self {
-                stop_sender: None,
-                thread: None,
-            };
-        }
-
+    fn start() -> io::Result<Self> {
+        let input_bytes = Arc::new(AtomicU64::new(0));
+        let output_bytes = Arc::new(AtomicU64::new(0));
+        let input = Arc::clone(&input_bytes);
+        let output = Arc::clone(&output_bytes);
         let (stop_sender, stop_receiver) = mpsc::channel();
         let started = Instant::now();
-        let thread = thread::spawn(move || {
+        let thread = thread::Builder::new().spawn(move || {
             while let Err(mpsc::RecvTimeoutError::Timeout) =
                 stop_receiver.recv_timeout(PROGRESS_INTERVAL)
             {
                 eprintln!(
                     "FAST_TARZST_PROGRESS {} {} {}",
-                    input_bytes.load(Ordering::Relaxed),
-                    output_bytes.load(Ordering::Relaxed),
+                    input.load(Ordering::Relaxed),
+                    output.load(Ordering::Relaxed),
                     started.elapsed().as_millis()
                 );
             }
-        });
+        })?;
 
-        Self {
+        Ok(Self {
+            input_bytes,
+            output_bytes,
             stop_sender: Some(stop_sender),
             thread: Some(thread),
-        }
-    }
-
-    fn stop(&mut self) {
-        self.stop_sender.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        })
     }
 }
 
 impl Drop for ProgressReporter {
     fn drop(&mut self) {
-        self.stop();
+        self.stop_sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -526,10 +536,8 @@ impl<W> InterruptibleWriter<W> {
 
     fn check_cancelled(&self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Relaxed) {
-            Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "処理がキャンセルされました",
-            ))
+            // write_all retries Interrupted forever, including in tar::Builder::drop.
+            Err(io::Error::other("処理がキャンセルされました"))
         } else {
             Ok(())
         }
@@ -591,11 +599,13 @@ mod tests {
             &source,
             source.file_name().unwrap(),
             output_file,
-            DEFAULT_COMPRESSION_LEVEL,
-            logical_worker_count(),
-            &test_tuning(),
-            true,
-            false,
+            &ArchiveOptions {
+                compression_level: DEFAULT_COMPRESSION_LEVEL,
+                workers: logical_worker_count(),
+                tuning: test_tuning(),
+                preserve_order: true,
+                show_progress: false,
+            },
             Arc::new(AtomicBool::new(false)),
         )?;
 
@@ -633,10 +643,19 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_is_not_retried_by_write_all() {
+        let mut writer = InterruptibleWriter::new(Vec::new(), Arc::new(AtomicBool::new(true)));
+        let error = writer.write(b"data").unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(writer.into_inner().is_empty());
+    }
+
+    #[test]
     fn rejects_a_destination_inside_the_source() {
-        let source = Path::new(r"C:\data");
-        assert!(validate_locations(source, Path::new(r"C:\data\backup")).is_err());
-        assert!(validate_locations(source, Path::new(r"D:\backup")).is_ok());
+        let source = Path::new("data");
+        assert!(validate_locations(source, source).is_err());
+        assert!(validate_locations(source, &source.join("backup")).is_err());
+        assert!(validate_locations(source, Path::new("data-backup")).is_ok());
     }
 
     #[test]

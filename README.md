@@ -62,7 +62,11 @@ be overridden with environment variables:
 
 - `FAST_TARZST_IO_WORKERS`: read-ahead thread count (default twice the logical CPU count, clamped to 16-64)
 - `FAST_TARZST_BUDGET_MB`: read-ahead memory ceiling in MiB (default one eighth of physical RAM, clamped to 512-4096)
-- `FAST_TARZST_CHUNK_MB`: read chunk for large files in MiB (default 4-16 depending on the budget)
+- `FAST_TARZST_CHUNK_MB`: read chunk for large files in MiB (default 4-16, capped at the configured budget)
+
+The budget covers active and idle file buffers. Zstandard, directory metadata
+and other process memory are separate. A small budget may limit how many
+workers can read at once.
 
 Raising `FAST_TARZST_IO_WORKERS` helps where opening a file is slow, such as
 network drives and cloud storage.
@@ -78,6 +82,17 @@ as `_1` or `_2` is appended; existing files are never overwritten.
 
 If the destination is the source itself or lies below it, the run is refused
 so that the archive being written cannot be swallowed into itself.
+
+## Extracting on Windows
+
+Starting with 0.6.2, PAX records identify non-ASCII names as UTF-8.
+
+```powershell
+tar.exe -xf "source-name_YYYYMMDD-HHMMSS.tar.zst"
+```
+
+If Windows tar misreads names in older archives, use
+`tar.exe --options hdrcharset=UTF-8 -xf "archive.tar.zst"`.
 
 ## Extracting on Linux
 
@@ -107,7 +122,7 @@ format and extraction compatibility are the same as any other tar.zst.
 
 - The read-ahead memory ceiling defaults to one eighth of physical RAM (512 MiB to 4 GiB). Actual use varies with the file size distribution.
 - With the default completion-order emission, entry order inside the archive is nondeterministic. Pass `--ordered` when byte-level reproducibility is required.
-- If source files change during a run, whole-archive consistency is not guaranteed. Files whose size changes while being read are detected as errors.
+- Archive a stable source tree. A short read or a size mismatch when reading the final chunk causes an error. Same-size edits and changes after a read can go undetected.
 - A power loss or a forced process termination can leave a partially written `.tar.zst` behind.
 - Symlinks and junctions are not followed; they are stored as links.
 

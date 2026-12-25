@@ -4,8 +4,8 @@ use std::io;
 use std::io::prelude::*;
 use std::path::Path;
 use std::str;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use crate::header::BLOCK_SIZE;
 use crate::header::GNU_SPARSE_HEADERS_COUNT;
@@ -757,7 +757,11 @@ impl Drop for EntryWriter<'_> {
     }
 }
 
-fn append(mut dst: &mut dyn Write, header: &Header, mut data: &mut dyn Read) -> io::Result<()> {
+pub(crate) fn append(
+    mut dst: &mut dyn Write,
+    header: &Header,
+    mut data: &mut dyn Read,
+) -> io::Result<()> {
     dst.write_all(header.as_bytes())?;
     let len = copy_with_adaptive_buffer(
         &mut data,
@@ -945,11 +949,7 @@ fn append_file(
         append_extended_sparse_headers(dst, &sparse_entries)?;
         for entry in sparse_entries.entries {
             file.seek(io::SeekFrom::Start(entry.offset))?;
-            copy_with_adaptive_buffer(
-                &mut file.take(entry.num_bytes),
-                dst,
-                entry.num_bytes,
-            )?;
+            copy_with_adaptive_buffer(&mut file.take(entry.num_bytes), dst, entry.num_bytes)?;
         }
         pad_zeroes(dst, sparse_entries.on_disk_size)?;
     } else {
@@ -1194,9 +1194,9 @@ mod prefetch {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
     use std::path::PathBuf;
-    use std::sync::Mutex;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;
+    use std::sync::Mutex;
     use std::thread;
     use std::time::Duration;
 
@@ -1220,9 +1220,8 @@ mod prefetch {
         kind: ScannedKind,
     }
 
-    /// One unit of buffered file data. `buffer` is owned by the pool and
-    /// always has length equal to its pool-class capacity; only the first
-    /// `valid` bytes are file contents.
+    /// One unit of buffered file data. Only the first `valid` bytes contain
+    /// this chunk. The pool accounts for the entire reserved capacity.
     struct Chunk {
         buffer: Vec<u8>,
         valid: usize,
@@ -1240,7 +1239,10 @@ mod prefetch {
         source_path: PathBuf,
         offset: u64,
         len: usize,
+        last: bool,
         small: bool,
+        capacity: usize,
+        buffer: Vec<u8>,
     }
 
     enum Event {
@@ -1249,40 +1251,59 @@ mod prefetch {
         ChunkReady(TaskKey, io::Result<Chunk>),
     }
 
-    /// Reusable buffers, one class per capacity. Buffers are allocated once
-    /// and then recycled for the whole archive run, so workers neither
-    /// allocate nor zero memory per file.
+    /// Only the writer manages the pool. An empty Vec tells the worker to
+    /// allocate a fresh buffer, keeping that work off the writer thread.
+    #[derive(Default)]
     struct BufferPool {
-        small: Mutex<Vec<Vec<u8>>>,
-        chunk: Mutex<Vec<Vec<u8>>>,
+        small: Vec<Vec<u8>>,
+        chunk: Vec<Vec<u8>>,
+        cached_bytes: usize,
     }
 
     impl BufferPool {
-        fn take(&self, small: bool, small_capacity: usize, chunk_capacity: usize) -> Vec<u8> {
-            let store = if small { &self.small } else { &self.chunk };
-            let reused = store.lock().ok().and_then(|mut buffers| buffers.pop());
-            match reused {
-                Some(buffer) => buffer,
-                None => {
-                    let capacity = if small { small_capacity } else { chunk_capacity };
-                    let mut buffer = Vec::with_capacity(capacity);
-                    // SAFETY: `read_exact_at` overwrites the leading `valid`
-                    // bytes before anything reads them, and only `u8` (no
-                    // invalid bit patterns, no drop) is involved. This is the
-                    // usual uninitialized-read-buffer pattern; spelling it
-                    // without `set_len` would memset every fresh buffer.
-                    unsafe { buffer.set_len(capacity) };
-                    buffer
-                }
+        fn take(&mut self, small: bool, spare_bytes: usize) -> Vec<u8> {
+            let (store, other) = if small {
+                (&mut self.small, &mut self.chunk)
+            } else {
+                (&mut self.chunk, &mut self.small)
+            };
+            if let Some(buffer) = store.pop() {
+                self.cached_bytes -= buffer.capacity();
+                return buffer;
             }
+            // The new task has already reserved its capacity. Evict idle
+            // buffers of the other size before allocating across classes.
+            while self.cached_bytes > spare_bytes {
+                self.cached_bytes -= other.pop().unwrap().capacity();
+            }
+            Vec::new()
         }
 
-        fn give(&self, buffer: Vec<u8>, small: bool) {
-            let store = if small { &self.small } else { &self.chunk };
-            if let Ok(mut buffers) = store.lock() {
-                buffers.push(buffer);
-            }
+        fn give(&mut self, buffer: Vec<u8>, small: bool) {
+            self.cached_bytes += buffer.capacity();
+            let store = if small {
+                &mut self.small
+            } else {
+                &mut self.chunk
+            };
+            store.push(buffer);
         }
+    }
+
+    #[test]
+    fn pool_counts_reserved_capacity_across_size_classes() {
+        let mut pool = BufferPool::default();
+        // Only a few bytes were initialized, but all capacity is reserved.
+        for _ in 0..4 {
+            let mut buffer = Vec::with_capacity(1024);
+            buffer.push(1);
+            pool.give(buffer, true);
+        }
+        assert_eq!(pool.cached_bytes, 4096);
+        assert_eq!(pool.take(false, 1024).capacity(), 0);
+        assert_eq!(pool.cached_bytes, 1024);
+        assert_eq!(pool.take(true, 0).capacity(), 1024);
+        assert_eq!(pool.cached_bytes, 0);
     }
 
     struct FileState {
@@ -1309,7 +1330,7 @@ mod prefetch {
         chunk_capacity: usize,
         small_capacity: usize,
         read_ahead_chunks: u64,
-        pool: Arc<BufferPool>,
+        pool: BufferPool,
         in_flight_bytes: usize,
         scan_finished: bool,
         pending: HashMap<usize, PendingEntry>,
@@ -1332,57 +1353,50 @@ mod prefetch {
         options: BuilderOptions,
         config: &PrefetchConfig,
     ) -> io::Result<()> {
-        if options.follow || config.workers == 0 || config.budget_bytes == 0 || config.chunk_bytes == 0
+        if options.follow
+            || config.workers == 0
+            || config.budget_bytes == 0
+            || config.chunk_bytes == 0
         {
             return append_dir_all(dst, path, src_path, options);
         }
 
         let workers = config.workers;
-        let chunk_capacity = config.chunk_bytes;
+        let budget = config.budget_bytes;
+        let chunk_capacity = config.chunk_bytes.min(budget);
         let small_capacity = config.small_file_max.min(chunk_capacity);
-        // The budget must leave room for one in-progress read per worker plus
-        // the reserve the streaming file relies on; otherwise it could admit
-        // less work than a single file needs to make progress.
-        let budget = config
-            .budget_bytes
-            .max((workers + 4).saturating_mul(chunk_capacity));
-
-        let pool = Arc::new(BufferPool {
-            small: Mutex::new(Vec::new()),
-            chunk: Mutex::new(Vec::new()),
-        });
         let cancel = config.cancel.clone();
 
         thread::scope(|scope| {
-            let (event_sender, event_receiver) =
-                mpsc::sync_channel::<Event>(EVENT_QUEUE_CAPACITY);
+            let (event_sender, event_receiver) = mpsc::sync_channel::<Event>(EVENT_QUEUE_CAPACITY);
+            // Bound scanned-but-unwritten entries as well as queued events.
+            // The writer must always be able to receive worker completions.
+            let (scan_slots, used_slots) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
             let (task_sender, task_receiver) = mpsc::channel::<Task>();
             let task_receiver = Arc::new(Mutex::new(task_receiver));
 
             for _ in 0..workers {
                 let task_receiver = Arc::clone(&task_receiver);
                 let event_sender = event_sender.clone();
-                let pool = Arc::clone(&pool);
                 let cancel = cancel.clone();
-                scope.spawn(move || {
-                    worker_loop(
-                        &task_receiver,
-                        &event_sender,
-                        &pool,
-                        small_capacity,
-                        chunk_capacity,
-                        &cancel,
-                    );
-                });
+                thread::Builder::new().spawn_scoped(scope, move || {
+                    worker_loop(&task_receiver, &event_sender, &cancel);
+                })?;
             }
 
             {
                 let event_sender = event_sender.clone();
                 let cancel = cancel.clone();
-                scope.spawn(move || {
-                    let result = scan_tree(path, src_path, &event_sender, cancel.as_deref());
+                thread::Builder::new().spawn_scoped(scope, move || {
+                    let result = scan_tree(
+                        path,
+                        src_path,
+                        &event_sender,
+                        &scan_slots,
+                        cancel.as_deref(),
+                    );
                     let _ = event_sender.send(Event::ScanFinished(result));
-                });
+                })?;
             }
             drop(event_sender);
 
@@ -1395,7 +1409,7 @@ mod prefetch {
                 chunk_capacity,
                 small_capacity,
                 read_ahead_chunks: workers as u64,
-                pool,
+                pool: BufferPool::default(),
                 in_flight_bytes: 0,
                 scan_finished: false,
                 pending: HashMap::new(),
@@ -1406,8 +1420,9 @@ mod prefetch {
                 deferred: VecDeque::new(),
             };
 
-            let result = pipeline.run(&event_receiver, &task_sender);
+            let result = pipeline.run(&event_receiver, &task_sender, &used_slots);
 
+            drop(used_slots);
             drop(task_sender);
             drop(event_receiver);
             result
@@ -1417,9 +1432,6 @@ mod prefetch {
     fn worker_loop(
         task_receiver: &Mutex<mpsc::Receiver<Task>>,
         event_sender: &mpsc::SyncSender<Event>,
-        pool: &BufferPool,
-        small_capacity: usize,
-        chunk_capacity: usize,
         cancel: &Option<Arc<AtomicBool>>,
     ) {
         loop {
@@ -1436,30 +1448,39 @@ mod prefetch {
                     Err(_) => return,
                 }
             };
-            let result = read_task(&task, pool, small_capacity, chunk_capacity);
-            if event_sender
-                .send(Event::ChunkReady(task.key, result))
-                .is_err()
-            {
+            let key = task.key;
+            let result = read_task(task);
+            if event_sender.send(Event::ChunkReady(key, result)).is_err() {
                 return;
             }
         }
     }
 
-    fn read_task(
-        task: &Task,
-        pool: &BufferPool,
-        small_capacity: usize,
-        chunk_capacity: usize,
-    ) -> io::Result<Chunk> {
-        let mut buffer = pool.take(task.small, small_capacity, chunk_capacity);
-        let file = fs::File::open(&task.source_path)?;
-        read_exact_at(&file, &mut buffer[..task.len], task.offset).map_err(|error| {
+    fn read_task(task: Task) -> io::Result<Chunk> {
+        let mut buffer = task.buffer;
+        if buffer.capacity() == 0 {
+            buffer
+                .try_reserve_exact(task.capacity)
+                .map_err(io::Error::other)?;
+        }
+        // Never expose uninitialized bytes to seek_read. Grow the initialized
+        // prefix only when needed, especially for tiny files in a large pool.
+        if buffer.len() < task.len {
+            buffer.resize(task.len, 0);
+        }
+        let with_path = |error: io::Error| {
             io::Error::new(
                 error.kind(),
                 format!("{} when reading {}", error, task.source_path.display()),
             )
-        })?;
+        };
+        let file = fs::File::open(&task.source_path).map_err(with_path)?;
+        read_exact_at(&file, &mut buffer[..task.len], task.offset).map_err(with_path)?;
+        if task.last && file.metadata().map_err(with_path)?.len() != task.offset + task.len as u64 {
+            return Err(with_path(io::Error::other(
+                "file changed size while it was being archived",
+            )));
+        }
         Ok(Chunk {
             buffer,
             valid: task.len,
@@ -1497,6 +1518,7 @@ mod prefetch {
         path: &Path,
         src_path: &Path,
         event_sender: &mpsc::SyncSender<Event>,
+        scan_slots: &mpsc::SyncSender<()>,
         cancel: Option<&AtomicBool>,
     ) -> io::Result<()> {
         let root_metadata = fs::symlink_metadata(src_path)?;
@@ -1510,12 +1532,13 @@ mod prefetch {
             let archive_path = path.join(source_path.strip_prefix(src_path).unwrap());
             let file_type = metadata.file_type();
             let kind = if file_type.is_dir() {
-                let mut children = Vec::new();
                 for child in fs::read_dir(&source_path)? {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        return Err(cancelled_error());
+                    }
                     let child = child?;
-                    children.push((child.path(), child.metadata()?));
+                    stack.push((child.path(), child.metadata()?));
                 }
-                stack.extend(children);
                 if archive_path == Path::new("") {
                     continue;
                 }
@@ -1538,7 +1561,7 @@ mod prefetch {
                 kind,
             };
             index += 1;
-            if event_sender.send(Event::Scanned(entry)).is_err() {
+            if scan_slots.send(()).is_err() || event_sender.send(Event::Scanned(entry)).is_err() {
                 return Ok(());
             }
         }
@@ -1555,15 +1578,50 @@ mod prefetch {
         io::Error::new(io::ErrorKind::Interrupted, "operation cancelled")
     }
 
-    fn write_file_header(
+    fn write_entry_header(
         dst: &mut dyn Write,
         entry: &ScannedEntry,
         options: BuilderOptions,
     ) -> io::Result<()> {
+        let path = &entry.archive_path;
+        let link = match &entry.kind {
+            ScannedKind::Symlink(target) => Some(target.as_path()),
+            _ => None,
+        };
+        if path.as_os_str().is_ascii() && link.is_none_or(|p| p.as_os_str().is_ascii()) {
+            return append_fs(
+                dst,
+                path,
+                &entry.metadata,
+                options.mode,
+                options.preserve_absolute,
+                link,
+            );
+        }
+
+        // Windows bsdtar interprets plain GNU names in the system code page.
+        // PAX path/linkpath fields explicitly carry UTF-8. Keep tar's usual
+        // validated base header but suppress redundant GNU long-name records.
         let mut header = Header::new_gnu();
-        prepare_header_path(dst, &mut header, &entry.archive_path, options.preserve_absolute)?;
+        prepare_header_path(
+            &mut io::sink(),
+            &mut header,
+            path,
+            options.preserve_absolute,
+        )?;
         header.set_metadata_in_mode(&entry.metadata, options.mode);
+        if let Some(target) = link {
+            prepare_header_link(&mut io::sink(), &mut header, target)?;
+        }
         header.set_cksum();
+        let path = path2bytes(path)?;
+        let target = link.map(path2bytes).transpose()?;
+        let fields = std::iter::once((crate::pax::PAX_PATH, path.as_ref())).chain(
+            target
+                .as_deref()
+                .map(|value| (crate::pax::PAX_LINKPATH, value)),
+        );
+        crate::pax::append_pax_extensions(dst, fields)?;
         dst.write_all(header.as_bytes())
     }
 
@@ -1572,9 +1630,19 @@ mod prefetch {
             &mut self,
             events: &mpsc::Receiver<Event>,
             task_sender: &mpsc::Sender<Task>,
+            used_slots: &mpsc::Receiver<()>,
         ) -> io::Result<()> {
             loop {
+                if is_cancelled(&self.cancel) {
+                    return Err(cancelled_error());
+                }
+                let before = self.pending.len() + self.deferred.len();
                 self.emit()?;
+                let remaining = self.pending.len() + self.deferred.len();
+                for _ in remaining..before {
+                    // The scanner claims one slot before sending each entry.
+                    used_slots.try_recv().expect("missing scan slot");
+                }
                 self.dispatch(task_sender)?;
                 if self.scan_finished
                     && self.pending.is_empty()
@@ -1584,8 +1652,13 @@ mod prefetch {
                 {
                     return Ok(());
                 }
+                // Already-buffered entries need no new event. Waiting here
+                // used to add a full poll interval per entry at end of scan.
+                if self.streaming.is_none() && !self.ready_to_stream.is_empty() {
+                    continue;
+                }
                 match events.recv_timeout(CANCEL_POLL_INTERVAL) {
-                    Ok(Event::Scanned(entry)) => self.register_scanned(entry)?,
+                    Ok(Event::Scanned(entry)) => self.register_scanned(entry),
                     Ok(Event::ScanFinished(result)) => {
                         self.scan_finished = true;
                         result?;
@@ -1593,11 +1666,10 @@ mod prefetch {
                     Ok(Event::ChunkReady(key, result)) => self.handle_chunk(key, result)?,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        return Err(io::Error::other("tar prefetch workers stopped unexpectedly"));
+                        return Err(io::Error::other(
+                            "tar prefetch workers stopped unexpectedly",
+                        ));
                     }
-                }
-                if is_cancelled(&self.cancel) {
-                    return Err(cancelled_error());
                 }
             }
         }
@@ -1622,59 +1694,33 @@ mod prefetch {
             }
         }
 
-        fn register_scanned(&mut self, entry: ScannedEntry) -> io::Result<()> {
-            match entry.kind {
-                ScannedKind::Directory | ScannedKind::Symlink(_) => {
-                    if self.preserve_order {
-                        self.scan_order.push_back(entry.index);
-                        self.pending.insert(entry.index, PendingEntry::Metadata(entry));
-                    } else if self.streaming.is_some() {
-                        self.deferred.push_back(entry);
-                    } else {
-                        self.write_metadata_entry(&entry)?;
-                    }
-                }
-                ScannedKind::File => {
-                    let len = entry.metadata.len();
-                    let small = len <= self.small_capacity as u64;
-                    let chunks_total = if small {
-                        u64::from(len > 0)
-                    } else {
-                        len.div_ceil(self.chunk_capacity as u64)
-                    };
-                    if chunks_total == 0 && !self.preserve_order {
-                        // Empty files carry no data; write them as soon as
-                        // the writer is between entries.
-                        if self.streaming.is_some() {
-                            self.deferred.push_back(entry);
-                        } else {
-                            write_file_header(self.dst, &entry, self.options)?;
-                            pad_zeroes(self.dst, 0)?;
-                        }
-                        return Ok(());
-                    }
-                    let index = entry.index;
-                    self.pending.insert(
-                        index,
-                        PendingEntry::File(Box::new(FileState {
-                            entry,
-                            small,
-                            chunks_total,
-                            next_dispatch: 0,
-                            next_write: 0,
-                            arrived: BTreeMap::new(),
-                            header_written: false,
-                        })),
-                    );
-                    if self.preserve_order {
-                        self.scan_order.push_back(index);
-                    }
-                    if chunks_total > 0 {
-                        self.dispatch_queue.push_back(index);
-                    }
-                }
+        fn register_scanned(&mut self, entry: ScannedEntry) {
+            let index = entry.index;
+            if self.preserve_order {
+                self.scan_order.push_back(index);
             }
-            Ok(())
+            let len = entry.metadata.len();
+            if !matches!(entry.kind, ScannedKind::File) || len == 0 {
+                if self.preserve_order {
+                    self.pending.insert(index, PendingEntry::Metadata(entry));
+                } else {
+                    self.deferred.push_back(entry);
+                }
+                return;
+            }
+            self.pending.insert(
+                index,
+                PendingEntry::File(Box::new(FileState {
+                    entry,
+                    small: len <= self.small_capacity as u64,
+                    chunks_total: len.div_ceil(self.chunk_capacity as u64),
+                    next_dispatch: 0,
+                    next_write: 0,
+                    arrived: BTreeMap::new(),
+                    header_written: false,
+                })),
+            );
+            self.dispatch_queue.push_back(index);
         }
 
         fn handle_chunk(&mut self, key: TaskKey, result: io::Result<Chunk>) -> io::Result<()> {
@@ -1702,11 +1748,10 @@ mod prefetch {
             if self.preserve_order {
                 while let Some(&head) = self.scan_order.front() {
                     if matches!(self.pending.get(&head), Some(PendingEntry::Metadata(_))) {
-                        let Some(PendingEntry::Metadata(entry)) = self.pending.remove(&head)
-                        else {
+                        let Some(PendingEntry::Metadata(entry)) = self.pending.remove(&head) else {
                             unreachable!();
                         };
-                        self.write_metadata_entry(&entry)?;
+                        write_entry_header(self.dst, &entry, self.options)?;
                         self.scan_order.pop_front();
                         continue;
                     }
@@ -1733,11 +1778,6 @@ mod prefetch {
                     if let Some(&index) = self.ready_to_stream.iter().next() {
                         self.ready_to_stream.remove(&index);
                         self.streaming = Some(index);
-                        if let Some(position) =
-                            self.dispatch_queue.iter().position(|&queued| queued == index)
-                        {
-                            self.dispatch_queue.remove(position);
-                        }
                     }
                 }
                 if let Some(index) = self.streaming {
@@ -1754,15 +1794,7 @@ mod prefetch {
         /// written. Must only be called while the writer is between entries.
         fn drain_deferred(&mut self) -> io::Result<()> {
             while let Some(entry) = self.deferred.pop_front() {
-                match entry.kind {
-                    ScannedKind::File => {
-                        write_file_header(self.dst, &entry, self.options)?;
-                        pad_zeroes(self.dst, 0)?;
-                    }
-                    ScannedKind::Directory | ScannedKind::Symlink(_) => {
-                        self.write_metadata_entry(&entry)?;
-                    }
-                }
+                write_entry_header(self.dst, &entry, self.options)?;
             }
             Ok(())
         }
@@ -1775,7 +1807,7 @@ mod prefetch {
             };
             while let Some(chunk) = state.arrived.remove(&state.next_write) {
                 if !state.header_written {
-                    write_file_header(self.dst, &state.entry, self.options)?;
+                    write_entry_header(self.dst, &state.entry, self.options)?;
                     state.header_written = true;
                 }
                 self.dst.write_all(&chunk.buffer[..chunk.valid])?;
@@ -1789,10 +1821,6 @@ mod prefetch {
                 state.next_write += 1;
             }
             if state.next_write == state.chunks_total {
-                if !state.header_written {
-                    write_file_header(self.dst, &state.entry, self.options)?;
-                    state.header_written = true;
-                }
                 pad_zeroes(self.dst, state.entry.metadata.len())?;
                 self.pending.remove(&index);
                 return Ok(true);
@@ -1800,126 +1828,73 @@ mod prefetch {
             Ok(false)
         }
 
-        fn write_metadata_entry(&mut self, entry: &ScannedEntry) -> io::Result<()> {
-            let link_name = match &entry.kind {
-                ScannedKind::Directory => None,
-                ScannedKind::Symlink(target) => Some(target.as_path()),
-                ScannedKind::File => unreachable!(),
-            };
-            append_fs(
-                self.dst,
-                &entry.archive_path,
-                &entry.metadata,
-                self.options.mode,
-                self.options.preserve_absolute,
-                link_name,
-            )
-        }
-
         fn next_task_for(&mut self, index: usize) -> Option<Task> {
-            let (task, capacity) = {
-                let state = Self::file_state_mut_of(&mut self.pending, index)?;
-                if state.next_dispatch >= state.chunks_total {
-                    return None;
-                }
-                let chunk_index = state.next_dispatch;
-                state.next_dispatch += 1;
-                let (offset, len) = if state.small {
-                    (0, state.entry.metadata.len() as usize)
-                } else {
-                    let offset = chunk_index * self.chunk_capacity as u64;
-                    let len = (state.entry.metadata.len() - offset)
-                        .min(self.chunk_capacity as u64) as usize;
-                    (offset, len)
-                };
-                let task = Task {
-                    key: TaskKey {
-                        entry: index,
-                        chunk: chunk_index,
-                    },
-                    source_path: state.entry.source_path.clone(),
-                    offset,
-                    len,
-                    small: state.small,
-                };
-                let capacity = if state.small {
-                    self.small_capacity
-                } else {
-                    self.chunk_capacity
-                };
-                (task, capacity)
+            let state = Self::file_state_mut_of(&mut self.pending, index)?;
+            let capacity = if state.small {
+                self.small_capacity
+            } else {
+                self.chunk_capacity
             };
+            if state.next_dispatch >= state.chunks_total
+                || capacity > self.budget - self.in_flight_bytes
+            {
+                return None;
+            }
+            let chunk = state.next_dispatch;
+            state.next_dispatch += 1;
+            let offset = chunk * self.chunk_capacity as u64;
+            let len = (state.entry.metadata.len() - offset).min(capacity as u64) as usize;
             self.in_flight_bytes += capacity;
-            Some(task)
+            Some(Task {
+                key: TaskKey {
+                    entry: index,
+                    chunk,
+                },
+                source_path: state.entry.source_path.clone(),
+                offset,
+                len,
+                last: state.next_dispatch == state.chunks_total,
+                small: state.small,
+                capacity,
+                buffer: self
+                    .pool
+                    .take(state.small, self.budget - self.in_flight_bytes),
+            })
         }
 
-        fn stream_dispatch_eligible(&self, index: usize) -> bool {
-            let Some(state) = Self::file_state_of(&self.pending, index) else {
-                return false;
-            };
-            state.next_dispatch < state.chunks_total
-                && state.next_dispatch.saturating_sub(state.next_write) < self.read_ahead_chunks
-                && self.in_flight_bytes + self.chunk_capacity <= self.budget
-        }
-
-        /// Sends new read tasks to the workers. The streaming file always
-        /// gets priority; everything else is dispatched in scan order while
-        /// keeping a reserve free so the streaming file can never be starved
-        /// by entries that cannot be written yet.
+        /// Refill the active file first. Each write releases enough space
+        /// for its next chunk, even with a one-buffer budget. Never skip a
+        /// blocked queue head: in ordered mode later files cannot free space
+        /// until the earlier entry has been written.
         fn dispatch(&mut self, task_sender: &mpsc::Sender<Task>) -> io::Result<()> {
+            let send = |task| {
+                task_sender
+                    .send(task)
+                    .map_err(|_| io::Error::other("tar prefetch workers stopped unexpectedly"))
+            };
             if let Some(index) = self.streaming {
-                while self.stream_dispatch_eligible(index) {
+                while let Some(state) = Self::file_state_of(&self.pending, index) {
+                    if state.next_dispatch - state.next_write >= self.read_ahead_chunks {
+                        break;
+                    }
                     let Some(task) = self.next_task_for(index) else {
                         break;
                     };
-                    if task_sender.send(task).is_err() {
-                        return Err(io::Error::other("tar prefetch workers stopped unexpectedly"));
-                    }
+                    send(task)?;
                 }
             }
-            let reserve = if self.streaming.is_some() {
-                2 * self.chunk_capacity
-            } else {
-                0
-            };
-            let mut position = 0;
-            while position < self.dispatch_queue.len() {
-                let index = self.dispatch_queue[position];
-                if Some(index) == self.streaming {
-                    position += 1;
+            while let Some(&index) = self.dispatch_queue.front() {
+                if Some(index) == self.streaming
+                    || Self::file_state_of(&self.pending, index)
+                        .is_none_or(|state| state.next_dispatch == state.chunks_total)
+                {
+                    self.dispatch_queue.pop_front();
                     continue;
                 }
-                let mut exhausted = false;
-                loop {
-                    let Some(state) = Self::file_state_of(&self.pending, index) else {
-                        exhausted = true;
-                        break;
-                    };
-                    if state.next_dispatch >= state.chunks_total {
-                        exhausted = true;
-                        break;
-                    }
-                    let capacity = if state.small {
-                        self.small_capacity
-                    } else {
-                        self.chunk_capacity
-                    };
-                    if self.in_flight_bytes + capacity + reserve > self.budget {
-                        break;
-                    }
-                    let Some(task) = self.next_task_for(index) else {
-                        exhausted = true;
-                        break;
-                    };
-                    if task_sender.send(task).is_err() {
-                        return Err(io::Error::other("tar prefetch workers stopped unexpectedly"));
-                    }
-                }
-                if exhausted {
-                    self.dispatch_queue.remove(position);
-                } else {
-                    position += 1;
-                }
+                let Some(task) = self.next_task_for(index) else {
+                    break;
+                };
+                send(task)?;
             }
             Ok(())
         }

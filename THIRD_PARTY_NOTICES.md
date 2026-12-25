@@ -12,12 +12,12 @@ in place as `vendor/tar/LICENSE-MIT` and `vendor/tar/LICENSE-APACHE`, and are
 not superseded by this repository's LICENSE.
 
 The copy has been modified. `vendor/tar/FAST_TARZST_PATCH.md` describes the
-changes, all of which are confined to `src/builder.rs`: a reusable 8 MiB
+changes in `src/builder.rs` and `src/pax.rs`, including a reusable 8 MiB
 large-entry copy buffer, and a Windows-specific read-ahead pipeline in which a
 streaming directory scan feeds a worker pool that reads files of every size in
-chunks through a shared buffer pool, bounded by a byte budget. Entries are
+chunks through a writer-managed buffer pool, bounded by a byte budget. Entries are
 written as their data becomes ready, and `--ordered` restores deterministic
-scan order. Tar archive compatibility is unchanged.
+scan order. Non-ASCII paths use standard PAX records to identify UTF-8 names.
 
 The upstream `.github/` directory (CI and release workflows) was removed from
 the vendored copy so that it does not run against this repository. No other
